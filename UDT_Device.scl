@@ -1,0 +1,61 @@
+TYPE "UDT_Device"
+VERSION : 0.1
+   STRUCT
+      Name : String;   // Device name
+
+      Command : Struct   // Command structure
+         Automatic : Bool := FALSE;   // Automatic mode selected
+         Manual : Bool := FALSE;   // Manual mode selected
+         CmdStart_Auto : Bool := FALSE;   // Start command in automatic mode
+         CmdStart_Man : Bool := FALSE;   // Start command in manual mode (latched)
+         Inv_Speed_Man : Real := 0.0;   // Inverter speed setpoint in manual mode
+         Inv_Speed_Auto : Real := 0.0;   // Inverter speed setpoint in automatic mode
+      END_STRUCT;
+
+      Status : Struct   // Status structure
+         Ready : Bool := FALSE;   // Device ready status
+         Started : Bool := FALSE;   // Device started status
+         Running : Bool := FALSE;   // Device running status
+         Automatic : Bool := FALSE;   // Device in automatic mode
+         Manual : Bool := FALSE;   // Device in manual mode
+         Selector : Bool := FALSE;   // Mode selector position
+      END_STRUCT;
+
+      Monitor : Struct   // Monitoring values
+         Frequency_Fbk : Real := 0.0;   // Frequency feedback from inverter
+         Current : Real := 0.0;   // Current consumption
+         Power : Real := 0.0;   // Power consumption
+         Voltage : Real := 0.0;   // Voltage
+      END_STRUCT;
+
+      Timeout : Struct   // Timeout timer structure
+         PT : Time := T#0ms;   // Preset time
+         ET : Time := T#0ms;   // Elapsed time
+         IN : Bool := FALSE;   // Timer input
+         Q : Bool := FALSE;   // Timer output
+      END_STRUCT;
+
+      Worktime : Struct   // Working time tracking
+         Reset : Bool := FALSE;   // Reset partial worktime
+         Total : Struct   // Total worktime (cannot be reset)
+            Sec : SInt := 0;   // Seconds (0-59)
+            Min : SInt := 0;   // Minutes (0-59)
+            Hour : DInt := 0;   // Hours (unlimited)
+            Day : DInt := 0;   // Days (unlimited)
+            Week : DInt := 0;   // Weeks (unlimited)
+            Month : DInt := 0;   // Months (unlimited)
+            Year : DInt := 0;   // Years (unlimited)
+         END_STRUCT;
+         Partial : Struct   // Partial worktime (can be reset)
+            Sec : SInt := 0;   // Seconds (0-59)
+            Min : SInt := 0;   // Minutes (0-59)
+            Hour : DInt := 0;   // Hours (unlimited)
+            Day : DInt := 0;   // Days (unlimited)
+            Week : DInt := 0;   // Weeks (unlimited)
+            Month : DInt := 0;   // Months (unlimited)
+            Year : DInt := 0;   // Years (unlimited)
+         END_STRUCT;
+      END_STRUCT;
+
+   END_STRUCT;
+END_TYPE

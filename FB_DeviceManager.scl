@@ -1,0 +1,267 @@
+FUNCTION_BLOCK "FB_DeviceManager"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Ready : Bool;   // Device ready signal (highest priority)
+      Remote : Bool;   // Device in remote mode
+      Running : Bool;   // Device running feedback
+   END_VAR
+
+   VAR_OUTPUT
+      Out_Command : Bool;   // Start command output to device
+      Inverter_Speed : Real;   // Speed setpoint output to inverter
+   END_VAR
+
+   VAR_IN_OUT
+      Device : "UDT_Device";   // Device data structure
+   END_VAR
+
+   VAR
+      Timeout_Error : Bool := FALSE;   // Timeout error flag (static)
+      TimeoutTimer : TON;   // Timeout timer (30 seconds)
+      Start_Latched : Bool := FALSE;   // Latched start for manual mode
+      WorkTime_Cycle_Counter : DInt := 0;   // Cycle counter for worktime (1000 cycles = 1 second)
+      Prev_Running : Bool := FALSE;   // Previous scan Running value
+      Prev_Reset : Bool := FALSE;   // Previous scan Reset value
+   END_VAR
+
+   VAR_TEMP
+      temp_Command : Bool;   // Temporary command variable
+      temp_Speed : Real;   // Temporary speed variable
+   END_VAR
+
+
+BEGIN
+//=============================================================================
+// FB_DeviceManager - Device Management Function Block
+// Description: Manages pumps, motors and similar devices with manual/auto modes,
+//              worktime tracking, timeout monitoring, and inverter speed control
+//=============================================================================
+
+//-----------------------------------------------------------------------------
+// 1. MODE SELECTION LOGIC
+//-----------------------------------------------------------------------------
+// Set device status based on command mode selection
+// Manual and Automatic modes are mutually exclusive
+
+IF #Device.Command.Manual THEN
+    #Device.Status.Manual := TRUE;
+    #Device.Status.Automatic := FALSE;
+ELSIF #Device.Command.Automatic THEN
+    #Device.Status.Automatic := TRUE;
+    #Device.Status.Manual := FALSE;
+END_IF;
+
+//-----------------------------------------------------------------------------
+// 2. UPDATE DEVICE STATUS FROM INPUTS
+//-----------------------------------------------------------------------------
+// Update device status structure with current input values
+#Device.Status.Ready := #Ready;
+#Device.Status.Running := #Running;
+
+//-----------------------------------------------------------------------------
+// 3. START COMMAND LOGIC
+//-----------------------------------------------------------------------------
+// Ready signal has highest priority - no start command without Ready
+#temp_Command := FALSE;
+
+IF #Ready THEN
+    // MANUAL MODE
+    IF #Device.Status.Manual THEN
+        // Latch logic: Set latch when manual start command is given
+        IF #Device.Command.CmdStart_Man THEN
+            #Start_Latched := TRUE;
+        END_IF;
+
+        // Clear latch if Ready is lost
+        IF NOT #Ready THEN
+            #Start_Latched := FALSE;
+        END_IF;
+
+        // Update the latched command in Device structure
+        #Device.Command.CmdStart_Man := #Start_Latched;
+
+        // Output command if latched start is active
+        IF #Start_Latched THEN
+            #temp_Command := TRUE;
+        END_IF;
+    END_IF;
+
+    // AUTOMATIC MODE
+    IF #Device.Status.Automatic THEN
+        // In automatic mode, use CmdStart_Auto directly (no latch)
+        IF #Device.Command.CmdStart_Auto THEN
+            #temp_Command := TRUE;
+        END_IF;
+    END_IF;
+ELSE
+    // If Ready is lost, clear all start commands and latches
+    #Start_Latched := FALSE;
+    #Device.Command.CmdStart_Man := FALSE;
+    #temp_Command := FALSE;
+END_IF;
+
+// Set Started status based on command
+#Device.Status.Started := #temp_Command;
+
+// Assign to output
+#Out_Command := #temp_Command;
+
+//-----------------------------------------------------------------------------
+// 4. TIMEOUT ERROR LOGIC
+//-----------------------------------------------------------------------------
+// Monitor for timeout: If start command is sent but Running feedback
+// is not received within 30 seconds, set Timeout_Error for one scan
+
+// Reset timeout error at the beginning of each scan
+#Timeout_Error := FALSE;
+
+// Start timeout timer when command is active
+#Device.Timeout.IN := #Out_Command AND NOT #Running;
+
+// Configure timeout timer
+#TimeoutTimer(IN := #Device.Timeout.IN,
+              PT := T#30s);
+
+// Update Device timeout structure
+#Device.Timeout.PT := T#30s;
+#Device.Timeout.ET := #TimeoutTimer.ET;
+#Device.Timeout.Q := #TimeoutTimer.Q;
+
+// Set timeout error if timer expires (one scan pulse)
+IF #TimeoutTimer.Q THEN
+    #Timeout_Error := TRUE;
+END_IF;
+
+//-----------------------------------------------------------------------------
+// 5. WORKTIME TRACKING LOGIC
+//-----------------------------------------------------------------------------
+// Track device running time in Total (non-resettable) and Partial (resettable)
+// Time is tracked when Running input is TRUE
+
+// Worktime counting logic (assumes 100ms cycle time, 10 cycles = 1 second)
+// Adjust WorkTime_Cycle_Counter based on your PLC scan cycle
+IF #Running THEN
+    #WorkTime_Cycle_Counter := #WorkTime_Cycle_Counter + 1;
+
+    // When counter reaches 1000 (1 second at 1ms cycle), increment worktime
+    IF #WorkTime_Cycle_Counter >= 1000 THEN
+        #WorkTime_Cycle_Counter := 0;
+
+        // Increment TOTAL worktime (cannot be reset)
+        #Device.Worktime.Total.Sec := #Device.Worktime.Total.Sec + 1;
+
+        IF #Device.Worktime.Total.Sec >= 60 THEN
+            #Device.Worktime.Total.Sec := 0;
+            #Device.Worktime.Total.Min := #Device.Worktime.Total.Min + 1;
+
+            IF #Device.Worktime.Total.Min >= 60 THEN
+                #Device.Worktime.Total.Min := 0;
+                #Device.Worktime.Total.Hour := #Device.Worktime.Total.Hour + 1;
+
+                IF #Device.Worktime.Total.Hour >= 24 THEN
+                    #Device.Worktime.Total.Hour := 0;
+                    #Device.Worktime.Total.Day := #Device.Worktime.Total.Day + 1;
+
+                    IF #Device.Worktime.Total.Day >= 7 THEN
+                        #Device.Worktime.Total.Day := 0;
+                        #Device.Worktime.Total.Week := #Device.Worktime.Total.Week + 1;
+
+                        IF #Device.Worktime.Total.Week >= 4 THEN
+                            #Device.Worktime.Total.Week := 0;
+                            #Device.Worktime.Total.Month := #Device.Worktime.Total.Month + 1;
+
+                            IF #Device.Worktime.Total.Month >= 12 THEN
+                                #Device.Worktime.Total.Month := 0;
+                                #Device.Worktime.Total.Year := #Device.Worktime.Total.Year + 1;
+                            END_IF;
+                        END_IF;
+                    END_IF;
+                END_IF;
+            END_IF;
+        END_IF;
+
+        // Increment PARTIAL worktime (can be reset by operator)
+        #Device.Worktime.Partial.Sec := #Device.Worktime.Partial.Sec + 1;
+
+        IF #Device.Worktime.Partial.Sec >= 60 THEN
+            #Device.Worktime.Partial.Sec := 0;
+            #Device.Worktime.Partial.Min := #Device.Worktime.Partial.Min + 1;
+
+            IF #Device.Worktime.Partial.Min >= 60 THEN
+                #Device.Worktime.Partial.Min := 0;
+                #Device.Worktime.Partial.Hour := #Device.Worktime.Partial.Hour + 1;
+
+                IF #Device.Worktime.Partial.Hour >= 24 THEN
+                    #Device.Worktime.Partial.Hour := 0;
+                    #Device.Worktime.Partial.Day := #Device.Worktime.Partial.Day + 1;
+
+                    IF #Device.Worktime.Partial.Day >= 7 THEN
+                        #Device.Worktime.Partial.Day := 0;
+                        #Device.Worktime.Partial.Week := #Device.Worktime.Partial.Week + 1;
+
+                        IF #Device.Worktime.Partial.Week >= 4 THEN
+                            #Device.Worktime.Partial.Week := 0;
+                            #Device.Worktime.Partial.Month := #Device.Worktime.Partial.Month + 1;
+
+                            IF #Device.Worktime.Partial.Month >= 12 THEN
+                                #Device.Worktime.Partial.Month := 0;
+                                #Device.Worktime.Partial.Year := #Device.Worktime.Partial.Year + 1;
+                            END_IF;
+                        END_IF;
+                    END_IF;
+                END_IF;
+            END_IF;
+        END_IF;
+    END_IF;
+END_IF;
+
+// Reset PARTIAL worktime when operator requests (rising edge detection)
+IF #Device.Worktime.Reset AND NOT #Prev_Reset THEN
+    #Device.Worktime.Partial.Sec := 0;
+    #Device.Worktime.Partial.Min := 0;
+    #Device.Worktime.Partial.Hour := 0;
+    #Device.Worktime.Partial.Day := 0;
+    #Device.Worktime.Partial.Week := 0;
+    #Device.Worktime.Partial.Month := 0;
+    #Device.Worktime.Partial.Year := 0;
+END_IF;
+
+#Prev_Reset := #Device.Worktime.Reset;
+
+//-----------------------------------------------------------------------------
+// 6. INVERTER SPEED CONTROL LOGIC
+//-----------------------------------------------------------------------------
+// Control inverter speed based on mode and conditions
+// Speed is 0 if Ready is FALSE or no start command
+
+#temp_Speed := 0.0;
+
+IF #Ready AND #Out_Command THEN
+    // MANUAL MODE - Use manual speed setpoint
+    IF #Device.Status.Manual THEN
+        #temp_Speed := #Device.Command.Inv_Speed_Man;
+    END_IF;
+
+    // AUTOMATIC MODE - Use automatic speed setpoint
+    IF #Device.Status.Automatic THEN
+        #temp_Speed := #Device.Command.Inv_Speed_Auto;
+    END_IF;
+ELSE
+    // No Ready or no start command: Speed = 0
+    #temp_Speed := 0.0;
+END_IF;
+
+// Assign to output
+#Inverter_Speed := #temp_Speed;
+
+//-----------------------------------------------------------------------------
+// 7. UPDATE PREVIOUS SCAN VALUES
+//-----------------------------------------------------------------------------
+#Prev_Running := #Running;
+
+//=============================================================================
+// END OF FB_DeviceManager
+//=============================================================================
+
+END_FUNCTION_BLOCK
