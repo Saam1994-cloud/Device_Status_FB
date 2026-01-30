@@ -1,0 +1,32 @@
+TYPE "UDT_Device_Status"
+VERSION : 0.1
+   STRUCT
+      // Control and Status
+      Enable : Bool := TRUE;   // Device enabled for operation
+      Fault : Bool;   // Device fault flag
+      Available : Bool := TRUE;   // Device available for scheduling
+      InMaintenance : Bool;   // Device in maintenance mode
+
+      // Current State
+      Run : Bool;   // Run command output
+      Busy : Bool;   // Device is currently working
+      Idle : Bool := TRUE;   // Device is idle and ready
+      State : Int;   // 0=Idle, 1=Requested, 2=Running, 3=Cooldown, 4=Fault, 5=Maintenance
+
+      // Configuration
+      Priority : Int := 50;   // Priority level (0-100)
+      WorkDuration : Time := T#30S;   // Work duration override
+
+      // Statistics
+      TotalRuntime : Time;   // Total accumulated runtime
+      CycleCount : DInt;   // Number of completed cycles
+      ErrorCount : Int;   // Number of errors encountered
+      LastStartTime : Time;   // Timestamp of last start
+      Utilization : Real;   // Utilization percentage
+
+      // Diagnostics
+      LastErrorCode : Word;   // Last error code
+      LastErrorTime : Time;   // Timestamp of last error
+   END_STRUCT;
+
+END_TYPE

@@ -1,0 +1,265 @@
+// ============================================================================
+// EXAMPLE USAGE OF FB_Device_WorkTime_Optimizer
+// ============================================================================
+// This example shows how to implement the Device Work Time Optimizer
+// in your PLC program
+// ============================================================================
+
+ORGANIZATION_BLOCK "OB_Example_Main"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+
+   VAR_TEMP
+      i : Int;
+   END_VAR
+
+   VAR
+      // Instance of the optimizer function block
+      DeviceOptimizer : "FB_Device_WorkTime_Optimizer";
+
+      // Device management variables
+      Device : Array[1..6] of "UDT_Device_Status";
+
+      // Control interface
+      SystemEnable : Bool := TRUE;
+      SystemReset : Bool;
+      AutoModeActive : Bool := TRUE;
+
+      // Configuration
+      MaxConcurrentDevices : Int := 2;   // Run 2 devices at a time
+      SchedulingStrategy : Int := 2;   // 1=RoundRobin, 2=LeastUsed, 3=Priority, 4=Balanced
+
+      // Work requests (from process logic)
+      DeviceWorkRequest : Array[1..6] of Bool;
+
+      // Manual control (from HMI)
+      ManualStart : Array[1..6] of Bool;
+      ManualStop : Array[1..6] of Bool;
+
+      // System status for HMI
+      SystemStatus : Struct
+         Ready : Bool;
+         Error : Bool;
+         ErrorCode : Word;
+         ActiveDevices : Int;
+         PendingRequests : Int;
+         TotalCycles : DInt;
+         Efficiency : Real;
+      END_STRUCT;
+
+      // Process simulation (remove in real application)
+      SimulationTimer : TON;
+      SimulationCounter : Int;
+   END_VAR
+
+BEGIN
+   //==========================================================================
+   // 1. PROCESS LOGIC - Generate work requests based on your process
+   //==========================================================================
+
+   // Example: Simulate work requests (replace with your actual process logic)
+   #SimulationTimer(IN := #SystemEnable, PT := T#10S);
+   IF #SimulationTimer.Q THEN
+      #SimulationCounter := (#SimulationCounter + 1) MOD 6;
+      IF #SimulationCounter = 0 THEN
+         #SimulationCounter := 1;
+      END_IF;
+      #DeviceWorkRequest[#SimulationCounter] := TRUE;
+      #SimulationTimer(IN := FALSE);
+   END_IF;
+
+   // Clear work request after it's been processed
+   FOR #i := 1 TO 6 DO
+      IF #Device[#i].Busy THEN
+         #DeviceWorkRequest[#i] := FALSE;
+      END_IF;
+   END_FOR;
+
+   //==========================================================================
+   // 2. CALL THE OPTIMIZER FUNCTION BLOCK
+   //==========================================================================
+
+   #DeviceOptimizer(
+      // Control inputs
+      Enable := #SystemEnable,
+      Reset := #SystemReset,
+      AutoMode := #AutoModeActive,
+      MaxSimultaneousDevices := #MaxConcurrentDevices,
+      SchedulingMode := #SchedulingStrategy,
+
+      // Device requests and manual controls
+      DeviceRequest := #DeviceWorkRequest,
+      DeviceManualStart := #ManualStart,
+      DeviceManualStop := #ManualStop,
+
+      // Device configuration
+      DevicePriority[1] := #Device[1].Priority,
+      DevicePriority[2] := #Device[2].Priority,
+      DevicePriority[3] := #Device[3].Priority,
+      DevicePriority[4] := #Device[4].Priority,
+      DevicePriority[5] := #Device[5].Priority,
+      DevicePriority[6] := #Device[6].Priority,
+
+      DeviceAvailable[1] := #Device[1].Available AND NOT #Device[1].InMaintenance,
+      DeviceAvailable[2] := #Device[2].Available AND NOT #Device[2].InMaintenance,
+      DeviceAvailable[3] := #Device[3].Available AND NOT #Device[3].InMaintenance,
+      DeviceAvailable[4] := #Device[4].Available AND NOT #Device[4].InMaintenance,
+      DeviceAvailable[5] := #Device[5].Available AND NOT #Device[5].InMaintenance,
+      DeviceAvailable[6] := #Device[6].Available AND NOT #Device[6].InMaintenance,
+
+      DeviceFault[1] := #Device[1].Fault,
+      DeviceFault[2] := #Device[2].Fault,
+      DeviceFault[3] := #Device[3].Fault,
+      DeviceFault[4] := #Device[4].Fault,
+      DeviceFault[5] := #Device[5].Fault,
+      DeviceFault[6] := #Device[6].Fault,
+
+      // Timing parameters
+      WorkDuration := T#30S,
+      MinIdleTime := T#5S,
+
+      // Load balancing
+      EnableLoadBalancing := TRUE,
+      MaxRuntimeDeviation := 15.0,   // Max 15% runtime deviation allowed
+
+      // Outputs
+      DeviceRun => #Device[1].Run,
+      DeviceRun[2] => #Device[2].Run,
+      DeviceRun[3] => #Device[3].Run,
+      DeviceRun[4] => #Device[4].Run,
+      DeviceRun[5] => #Device[5].Run,
+      DeviceRun[6] => #Device[6].Run,
+
+      DeviceBusy => #Device[1].Busy,
+      DeviceBusy[2] => #Device[2].Busy,
+      DeviceBusy[3] => #Device[3].Busy,
+      DeviceBusy[4] => #Device[4].Busy,
+      DeviceBusy[5] => #Device[5].Busy,
+      DeviceBusy[6] => #Device[6].Busy,
+
+      DeviceIdle => #Device[1].Idle,
+      DeviceIdle[2] => #Device[2].Idle,
+      DeviceIdle[3] => #Device[3].Idle,
+      DeviceIdle[4] => #Device[4].Idle,
+      DeviceIdle[5] => #Device[5].Idle,
+      DeviceIdle[6] => #Device[6].Idle,
+
+      ActiveDeviceCount => #SystemStatus.ActiveDevices,
+      PendingRequestCount => #SystemStatus.PendingRequests,
+      SystemReady => #SystemStatus.Ready,
+      SystemError => #SystemStatus.Error,
+      ErrorCode => #SystemStatus.ErrorCode,
+      TotalCyclesCompleted => #SystemStatus.TotalCycles
+   );
+
+   //==========================================================================
+   // 3. UPDATE DEVICE STATUS STRUCTURES
+   //==========================================================================
+
+   FOR #i := 1 TO 6 DO
+      #Device[#i].State := #DeviceOptimizer.DeviceState[#i];
+      #Device[#i].TotalRuntime := #DeviceOptimizer.DeviceRuntime[#i];
+      #Device[#i].CycleCount := #DeviceOptimizer.DeviceCycleCount[#i];
+      #Device[#i].ErrorCount := #DeviceOptimizer.DeviceErrorCount[#i];
+      #Device[#i].Utilization := #DeviceOptimizer.DeviceUtilization[#i];
+   END_FOR;
+
+   #SystemStatus.Efficiency := #DeviceOptimizer.SystemEfficiency;
+
+   //==========================================================================
+   // 4. DEVICE CONTROL LOGIC - Send run commands to actual devices
+   //==========================================================================
+
+   // Device 1 control example
+   IF #Device[1].Run THEN
+      // Start Device 1 (e.g., motor, valve, pump, etc.)
+      "Device_1_Start" := TRUE;
+   ELSE
+      "Device_1_Start" := FALSE;
+   END_IF;
+
+   // Device 2 control example
+   IF #Device[2].Run THEN
+      "Device_2_Start" := TRUE;
+   ELSE
+      "Device_2_Start" := FALSE;
+   END_IF;
+
+   // Repeat for devices 3-6...
+   // ... (implement based on your hardware)
+
+   //==========================================================================
+   // 5. FEEDBACK FROM DEVICES - Update fault status
+   //==========================================================================
+
+   // Monitor device feedback and update fault flags
+   #Device[1].Fault := "Device_1_Fault_Feedback";
+   #Device[2].Fault := "Device_2_Fault_Feedback";
+   #Device[3].Fault := "Device_3_Fault_Feedback";
+   #Device[4].Fault := "Device_4_Fault_Feedback";
+   #Device[5].Fault := "Device_5_Fault_Feedback";
+   #Device[6].Fault := "Device_6_Fault_Feedback";
+
+END_ORGANIZATION_BLOCK
+
+
+// ============================================================================
+// DIFFERENT CONFIGURATION EXAMPLES
+// ============================================================================
+
+(*
+   // -----------------------------------
+   // Example 1: High-Priority Emergency Device
+   // -----------------------------------
+   Device[1].Priority := 100;  // Highest priority
+   Device[2].Priority := 50;   // Normal priority
+   Device[3].Priority := 50;
+   Device[4].Priority := 50;
+   Device[5].Priority := 50;
+   Device[6].Priority := 10;   // Low priority
+   SchedulingStrategy := 3;  // Priority-based scheduling
+
+
+   // -----------------------------------
+   // Example 2: Even Distribution with 3 Simultaneous Devices
+   // -----------------------------------
+   MaxConcurrentDevices := 3;
+   SchedulingStrategy := 2;  // Least used scheduling
+   EnableLoadBalancing := TRUE;
+
+
+   // -----------------------------------
+   // Example 3: Sequential Operation (One at a time)
+   // -----------------------------------
+   MaxConcurrentDevices := 1;
+   SchedulingStrategy := 1;  // Round-robin
+
+
+   // -----------------------------------
+   // Example 4: Fast Cycling with Short Work Duration
+   // -----------------------------------
+   WorkDuration := T#10S;     // Quick 10 second cycles
+   MinIdleTime := T#2S;       // Short 2 second break
+   MaxConcurrentDevices := 4; // Run 4 devices at once
+
+
+   // -----------------------------------
+   // Example 5: Planned Maintenance
+   // -----------------------------------
+   Device[3].InMaintenance := TRUE;  // Take device 3 offline
+   Device[3].Available := FALSE;
+
+
+   // -----------------------------------
+   // Example 6: Emergency Stop All Devices
+   // -----------------------------------
+   SystemEnable := FALSE;  // All devices will stop after completing current cycle
+
+
+   // -----------------------------------
+   // Example 7: Manual Mode Operation
+   // -----------------------------------
+   AutoModeActive := FALSE;
+   ManualStart[2] := TRUE;  // Manually start device 2
+   ManualStop[5] := TRUE;   // Manually stop device 5
+*)

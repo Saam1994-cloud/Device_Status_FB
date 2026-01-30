@@ -1,0 +1,572 @@
+FUNCTION_BLOCK "FB_Device_WorkTime_Optimizer"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Enable : Bool;   // Enable the function block
+      Reset : Bool;   // Reset all statistics and states
+      AutoMode : Bool := TRUE;   // TRUE = Auto scheduling, FALSE = Manual mode
+      MaxSimultaneousDevices : Int := 2;   // Number of devices that can work simultaneously (1-6)
+      SchedulingMode : Int := 1;   // 1=Round Robin, 2=Least Used, 3=Priority Based, 4=Balanced Runtime
+      DeviceRequest : Array[1..6] of Bool;   // External request to start device work
+      DeviceManualStart : Array[1..6] of Bool;   // Manual start command for each device
+      DeviceManualStop : Array[1..6] of Bool;   // Manual stop command for each device
+      DevicePriority : Array[1..6] of Int;   // Priority level for each device (0=lowest, 100=highest)
+      DeviceAvailable : Array[1..6] of Bool := TRUE, TRUE, TRUE, TRUE, TRUE, TRUE;   // Device availability status
+      DeviceFault : Array[1..6] of Bool;   // Device fault status
+      WorkDuration : Time := T#30S;   // Default work duration per device
+      MinIdleTime : Time := T#5S;   // Minimum idle time between consecutive device runs
+      EnableLoadBalancing : Bool := TRUE;   // Enable runtime balancing across devices
+      MaxRuntimeDeviation : Real := 10.0;   // Maximum allowed runtime deviation percentage
+   END_VAR
+
+   VAR_OUTPUT
+      DeviceRun : Array[1..6] of Bool;   // Command to run each device
+      DeviceBusy : Array[1..6] of Bool;   // Device is currently working
+      DeviceIdle : Array[1..6] of Bool;   // Device is idle and ready
+      ActiveDeviceCount : Int;   // Number of currently active devices
+      PendingRequestCount : Int;   // Number of pending work requests
+      SystemReady : Bool;   // System is ready to accept requests
+      SystemError : Bool;   // System error detected
+      ErrorCode : Word;   // Error code details
+      TotalCyclesCompleted : DInt;   // Total work cycles completed
+      CurrentScheduleIndex : Int;   // Current device being scheduled (for monitoring)
+   END_VAR
+
+   VAR
+      // Device state machine tracking
+      DeviceState : Array[1..6] of Int;   // 0=Idle, 1=Requested, 2=Running, 3=Cooldown, 4=Fault, 5=Maintenance
+      DeviceTimer : Array[1..6] of TON;   // Timer for each device work duration
+      DeviceCooldownTimer : Array[1..6] of TON;   // Cooldown/idle timer
+
+      // Statistics and runtime tracking
+      DeviceRuntime : Array[1..6] of Time;   // Total runtime for each device
+      DeviceCycleCount : Array[1..6] of DInt;   // Number of cycles completed per device
+      DeviceErrorCount : Array[1..6] of Int;   // Error count per device
+      DeviceLastStartTime : Array[1..6] of Time;   // Last start timestamp
+
+      // Scheduling and queue management
+      RequestQueue : Array[1..6] of Int;   // Queue of device indices waiting to run
+      QueueLength : Int;   // Current queue length
+      RoundRobinIndex : Int := 1;   // Index for round-robin scheduling
+
+      // Internal flags and timing
+      FirstScan : Bool := TRUE;   // First scan flag
+      ResetEdge : Bool;   // Rising edge detection for reset
+      SystemInitialized : Bool;   // System initialization complete
+
+      // Load balancing calculations
+      AverageRuntime : Time;   // Average runtime across all devices
+      MaxRuntime : Time;   // Maximum runtime among devices
+      MinRuntime : Time;   // Minimum runtime among devices
+      RuntimeBalance : Real;   // Runtime balance factor (0-100%)
+
+      // Performance metrics
+      SystemEfficiency : Real;   // System efficiency percentage
+      DeviceUtilization : Array[1..6] of Real;   // Utilization percentage per device
+      TotalSystemRuntime : Time;   // Total system runtime
+      SystemStartTime : Time;   // System start timestamp
+
+      // Temporary calculation variables
+      i : Int;   // Loop counter
+      j : Int;   // Secondary loop counter
+      tempDevice : Int;   // Temporary device index
+      tempValue : Time;   // Temporary time value
+      tempCount : Int;   // Temporary counter
+      canStart : Bool;   // Flag to check if device can start
+      lowestUsageDevice : Int;   // Device with lowest usage
+      lowestUsageValue : Time;   // Lowest usage value
+      highestPriorityDevice : Int;   // Device with highest priority in queue
+      highestPriorityValue : Int;   // Highest priority value
+
+      // Edge detection
+      DeviceRequestOld : Array[1..6] of Bool;   // Previous scan device request
+      EnableOld : Bool;   // Previous Enable state
+   END_VAR
+
+   VAR_TEMP
+      tempRuntime : Time;   // Temporary runtime calculation
+      tempDuration : DInt;   // Temporary duration in milliseconds
+      sumRuntime : DInt;   // Sum of all runtimes
+      deviation : Real;   // Runtime deviation
+   END_VAR
+
+   VAR CONSTANT
+      // Device states
+      STATE_IDLE : Int := 0;
+      STATE_REQUESTED : Int := 1;
+      STATE_RUNNING : Int := 2;
+      STATE_COOLDOWN : Int := 3;
+      STATE_FAULT : Int := 4;
+      STATE_MAINTENANCE : Int := 5;
+
+      // Scheduling modes
+      SCHED_ROUND_ROBIN : Int := 1;
+      SCHED_LEAST_USED : Int := 2;
+      SCHED_PRIORITY_BASED : Int := 3;
+      SCHED_BALANCED_RUNTIME : Int := 4;
+
+      // Error codes
+      ERR_NONE : Word := 16#0000;
+      ERR_INVALID_MAX_DEVICES : Word := 16#0001;
+      ERR_INVALID_SCHEDULING_MODE : Word := 16#0002;
+      ERR_DEVICE_FAULT : Word := 16#0010;
+      ERR_SYSTEM_OVERLOAD : Word := 16#0020;
+      ERR_RUNTIME_IMBALANCE : Word := 16#0040;
+      ERR_INITIALIZATION : Word := 16#0080;
+   END_VAR
+
+
+BEGIN
+   //=============================================================================
+   // 1. INITIALIZATION AND RESET LOGIC
+   //=============================================================================
+
+   // First scan initialization
+   IF #FirstScan THEN
+      #FirstScan := FALSE;
+      #SystemInitialized := FALSE;
+      #TotalCyclesCompleted := 0;
+      #QueueLength := 0;
+      #RoundRobinIndex := 1;
+
+      // Initialize all devices to idle
+      FOR #i := 1 TO 6 DO
+         #DeviceState[#i] := #STATE_IDLE;
+         #DeviceRun[#i] := FALSE;
+         #DeviceBusy[#i] := FALSE;
+         #DeviceIdle[#i] := TRUE;
+         #DeviceRuntime[#i] := T#0MS;
+         #DeviceCycleCount[#i] := 0;
+         #DeviceErrorCount[#i] := 0;
+         #DeviceUtilization[#i] := 0.0;
+      END_FOR;
+
+      #SystemStartTime := T#0MS;
+      #TotalSystemRuntime := T#0MS;
+   END_IF;
+
+   // Reset edge detection
+   IF #Reset AND NOT #ResetEdge THEN
+      #ResetEdge := TRUE;
+
+      // Reset all statistics
+      #TotalCyclesCompleted := 0;
+      #QueueLength := 0;
+      #RoundRobinIndex := 1;
+      #SystemError := FALSE;
+      #ErrorCode := #ERR_NONE;
+
+      // Reset all devices
+      FOR #i := 1 TO 6 DO
+         IF #DeviceState[#i] <> #STATE_RUNNING THEN
+            #DeviceState[#i] := #STATE_IDLE;
+            #DeviceRun[#i] := FALSE;
+            #DeviceBusy[#i] := FALSE;
+            #DeviceIdle[#i] := TRUE;
+         END_IF;
+         #DeviceRuntime[#i] := T#0MS;
+         #DeviceCycleCount[#i] := 0;
+         #DeviceErrorCount[#i] := 0;
+         #DeviceUtilization[#i] := 0.0;
+      END_FOR;
+
+      #TotalSystemRuntime := T#0MS;
+      #SystemStartTime := T#0MS;
+   ELSIF NOT #Reset THEN
+      #ResetEdge := FALSE;
+   END_IF;
+
+   // Enable edge detection - start system timer
+   IF #Enable AND NOT #EnableOld THEN
+      #SystemStartTime := #TotalSystemRuntime;
+   END_IF;
+   #EnableOld := #Enable;
+
+   // Initialize system if enabled
+   IF #Enable AND NOT #SystemInitialized THEN
+      #SystemInitialized := TRUE;
+   END_IF;
+
+   //=============================================================================
+   // 2. INPUT VALIDATION AND ERROR CHECKING
+   //=============================================================================
+
+   #ErrorCode := #ERR_NONE;
+   #SystemError := FALSE;
+
+   // Validate MaxSimultaneousDevices
+   IF #MaxSimultaneousDevices < 1 OR #MaxSimultaneousDevices > 6 THEN
+      #ErrorCode := #ERR_INVALID_MAX_DEVICES;
+      #SystemError := TRUE;
+   END_IF;
+
+   // Validate SchedulingMode
+   IF #SchedulingMode < 1 OR #SchedulingMode > 4 THEN
+      #ErrorCode := #ERR_INVALID_SCHEDULING_MODE;
+      #SystemError := TRUE;
+   END_IF;
+
+   // Check for device faults
+   FOR #i := 1 TO 6 DO
+      IF #DeviceFault[#i] THEN
+         #ErrorCode := #ErrorCode OR #ERR_DEVICE_FAULT;
+         #SystemError := TRUE;
+         #DeviceState[#i] := #STATE_FAULT;
+         #DeviceRun[#i] := FALSE;
+         #DeviceBusy[#i] := FALSE;
+         #DeviceIdle[#i] := FALSE;
+         #DeviceErrorCount[#i] := #DeviceErrorCount[#i] + 1;
+      ELSIF #DeviceState[#i] = #STATE_FAULT AND NOT #DeviceFault[#i] THEN
+         // Fault cleared, return to idle
+         #DeviceState[#i] := #STATE_IDLE;
+         #DeviceIdle[#i] := TRUE;
+      END_IF;
+   END_FOR;
+
+   //=============================================================================
+   // 3. DEVICE REQUEST HANDLING (Edge Detection)
+   //=============================================================================
+
+   IF #Enable AND NOT #SystemError THEN
+      FOR #i := 1 TO 6 DO
+         // Rising edge detection on device request
+         IF #DeviceRequest[#i] AND NOT #DeviceRequestOld[#i] THEN
+            IF #DeviceState[#i] = #STATE_IDLE AND #DeviceAvailable[#i] AND NOT #DeviceFault[#i] THEN
+               // Add to request queue
+               #DeviceState[#i] := #STATE_REQUESTED;
+               #DeviceIdle[#i] := FALSE;
+            END_IF;
+         END_IF;
+         #DeviceRequestOld[#i] := #DeviceRequest[#i];
+
+         // Manual start in manual mode
+         IF NOT #AutoMode AND #DeviceManualStart[#i] THEN
+            IF #DeviceState[#i] = #STATE_IDLE AND #DeviceAvailable[#i] AND NOT #DeviceFault[#i] THEN
+               #DeviceState[#i] := #STATE_REQUESTED;
+               #DeviceIdle[#i] := FALSE;
+            END_IF;
+         END_IF;
+
+         // Manual stop
+         IF #DeviceManualStop[#i] AND #DeviceState[#i] = #STATE_RUNNING THEN
+            #DeviceState[#i] := #STATE_COOLDOWN;
+            #DeviceRun[#i] := FALSE;
+            #DeviceBusy[#i] := FALSE;
+         END_IF;
+      END_FOR;
+   END_IF;
+
+   //=============================================================================
+   // 4. COUNT ACTIVE DEVICES AND PENDING REQUESTS
+   //=============================================================================
+
+   #ActiveDeviceCount := 0;
+   #PendingRequestCount := 0;
+
+   FOR #i := 1 TO 6 DO
+      IF #DeviceState[#i] = #STATE_RUNNING THEN
+         #ActiveDeviceCount := #ActiveDeviceCount + 1;
+      END_IF;
+
+      IF #DeviceState[#i] = #STATE_REQUESTED THEN
+         #PendingRequestCount := #PendingRequestCount + 1;
+      END_IF;
+   END_FOR;
+
+   //=============================================================================
+   // 5. DEVICE SCHEDULING LOGIC
+   //=============================================================================
+
+   IF #Enable AND #AutoMode AND NOT #SystemError THEN
+      // Check if we can start more devices
+      IF #ActiveDeviceCount < #MaxSimultaneousDevices AND #PendingRequestCount > 0 THEN
+
+         #tempDevice := 0;
+
+         // Select device based on scheduling mode
+         CASE #SchedulingMode OF
+
+            // ===== ROUND ROBIN SCHEDULING =====
+            #SCHED_ROUND_ROBIN:
+               // Find next requested device in round-robin order
+               #tempCount := 0;
+               WHILE #tempDevice = 0 AND #tempCount < 6 DO
+                  IF #RoundRobinIndex > 6 THEN
+                     #RoundRobinIndex := 1;
+                  END_IF;
+
+                  IF #DeviceState[#RoundRobinIndex] = #STATE_REQUESTED THEN
+                     #tempDevice := #RoundRobinIndex;
+                  END_IF;
+
+                  #RoundRobinIndex := #RoundRobinIndex + 1;
+                  #tempCount := #tempCount + 1;
+               END_WHILE;
+
+            // ===== LEAST USED SCHEDULING =====
+            #SCHED_LEAST_USED:
+               // Find device with lowest cycle count
+               #lowestUsageDevice := 0;
+               #lowestUsageValue := T#24H;
+
+               FOR #i := 1 TO 6 DO
+                  IF #DeviceState[#i] = #STATE_REQUESTED THEN
+                     IF #lowestUsageDevice = 0 OR #DeviceRuntime[#i] < #lowestUsageValue THEN
+                        #lowestUsageDevice := #i;
+                        #lowestUsageValue := #DeviceRuntime[#i];
+                     END_IF;
+                  END_IF;
+               END_FOR;
+
+               #tempDevice := #lowestUsageDevice;
+
+            // ===== PRIORITY BASED SCHEDULING =====
+            #SCHED_PRIORITY_BASED:
+               // Find device with highest priority
+               #highestPriorityDevice := 0;
+               #highestPriorityValue := -1;
+
+               FOR #i := 1 TO 6 DO
+                  IF #DeviceState[#i] = #STATE_REQUESTED THEN
+                     IF #DevicePriority[#i] > #highestPriorityValue THEN
+                        #highestPriorityDevice := #i;
+                        #highestPriorityValue := #DevicePriority[#i];
+                     END_IF;
+                  END_IF;
+               END_FOR;
+
+               #tempDevice := #highestPriorityDevice;
+
+            // ===== BALANCED RUNTIME SCHEDULING =====
+            #SCHED_BALANCED_RUNTIME:
+               // Find device with lowest runtime that is requested
+               IF #EnableLoadBalancing THEN
+                  #lowestUsageDevice := 0;
+                  #lowestUsageValue := T#24H;
+
+                  FOR #i := 1 TO 6 DO
+                     IF #DeviceState[#i] = #STATE_REQUESTED THEN
+                        IF #lowestUsageDevice = 0 OR #DeviceRuntime[#i] < #lowestUsageValue THEN
+                           #lowestUsageDevice := #i;
+                           #lowestUsageValue := #DeviceRuntime[#i];
+                        END_IF;
+                     END_IF;
+                  END_FOR;
+
+                  #tempDevice := #lowestUsageDevice;
+               ELSE
+                  // Fallback to round-robin if balancing disabled
+                  #tempCount := 0;
+                  WHILE #tempDevice = 0 AND #tempCount < 6 DO
+                     IF #RoundRobinIndex > 6 THEN
+                        #RoundRobinIndex := 1;
+                     END_IF;
+
+                     IF #DeviceState[#RoundRobinIndex] = #STATE_REQUESTED THEN
+                        #tempDevice := #RoundRobinIndex;
+                     END_IF;
+
+                     #RoundRobinIndex := #RoundRobinIndex + 1;
+                     #tempCount := #tempCount + 1;
+                  END_WHILE;
+               END_IF;
+
+         END_CASE;
+
+         // Start the selected device
+         IF #tempDevice > 0 AND #tempDevice <= 6 THEN
+            #canStart := TRUE;
+
+            // Check minimum idle time has elapsed
+            IF #DeviceLastStartTime[#tempDevice] > T#0MS THEN
+               IF (#TotalSystemRuntime - #DeviceLastStartTime[#tempDevice]) < #MinIdleTime THEN
+                  #canStart := FALSE;
+               END_IF;
+            END_IF;
+
+            IF #canStart THEN
+               #DeviceState[#tempDevice] := #STATE_RUNNING;
+               #DeviceRun[#tempDevice] := TRUE;
+               #DeviceBusy[#tempDevice] := TRUE;
+               #DeviceIdle[#tempDevice] := FALSE;
+               #DeviceLastStartTime[#tempDevice] := #TotalSystemRuntime;
+               #CurrentScheduleIndex := #tempDevice;
+
+               // Reset and start the device timer
+               #DeviceTimer[#tempDevice](IN := FALSE);
+            END_IF;
+         END_IF;
+      END_IF;
+   END_IF;
+
+   //=============================================================================
+   // 6. DEVICE STATE MACHINE EXECUTION
+   //=============================================================================
+
+   FOR #i := 1 TO 6 DO
+      CASE #DeviceState[#i] OF
+
+         // ===== IDLE STATE =====
+         #STATE_IDLE:
+            #DeviceRun[#i] := FALSE;
+            #DeviceBusy[#i] := FALSE;
+            #DeviceIdle[#i] := TRUE;
+
+         // ===== REQUESTED STATE =====
+         #STATE_REQUESTED:
+            // Waiting for scheduler to start device
+            #DeviceRun[#i] := FALSE;
+            #DeviceBusy[#i] := FALSE;
+            #DeviceIdle[#i] := FALSE;
+
+         // ===== RUNNING STATE =====
+         #STATE_RUNNING:
+            #DeviceRun[#i] := TRUE;
+            #DeviceBusy[#i] := TRUE;
+            #DeviceIdle[#i] := FALSE;
+
+            // Run device timer
+            #DeviceTimer[#i](IN := TRUE, PT := #WorkDuration);
+
+            // Update runtime statistics
+            IF #Enable THEN
+               #DeviceRuntime[#i] := #DeviceRuntime[#i] + T#100MS;  // Assuming 100ms cycle time
+            END_IF;
+
+            // Check if work duration completed
+            IF #DeviceTimer[#i].Q THEN
+               #DeviceState[#i] := #STATE_COOLDOWN;
+               #DeviceRun[#i] := FALSE;
+               #DeviceBusy[#i] := FALSE;
+               #DeviceCycleCount[#i] := #DeviceCycleCount[#i] + 1;
+               #TotalCyclesCompleted := #TotalCyclesCompleted + 1;
+
+               // Reset timer
+               #DeviceTimer[#i](IN := FALSE);
+               #DeviceCooldownTimer[#i](IN := FALSE);
+            END_IF;
+
+         // ===== COOLDOWN STATE =====
+         #STATE_COOLDOWN:
+            #DeviceRun[#i] := FALSE;
+            #DeviceBusy[#i] := FALSE;
+            #DeviceIdle[#i] := FALSE;
+
+            // Run cooldown timer
+            #DeviceCooldownTimer[#i](IN := TRUE, PT := #MinIdleTime);
+
+            // Check if cooldown completed
+            IF #DeviceCooldownTimer[#i].Q THEN
+               #DeviceState[#i] := #STATE_IDLE;
+               #DeviceIdle[#i] := TRUE;
+               #DeviceCooldownTimer[#i](IN := FALSE);
+            END_IF;
+
+         // ===== FAULT STATE =====
+         #STATE_FAULT:
+            #DeviceRun[#i] := FALSE;
+            #DeviceBusy[#i] := FALSE;
+            #DeviceIdle[#i] := FALSE;
+            // Fault handling done in error checking section
+
+         // ===== MAINTENANCE STATE =====
+         #STATE_MAINTENANCE:
+            #DeviceRun[#i] := FALSE;
+            #DeviceBusy[#i] := FALSE;
+            #DeviceIdle[#i] := FALSE;
+            // Can be set externally for planned maintenance
+
+      END_CASE;
+   END_FOR;
+
+   //=============================================================================
+   // 7. STATISTICS AND LOAD BALANCING CALCULATIONS
+   //=============================================================================
+
+   // Update total system runtime
+   IF #Enable THEN
+      #TotalSystemRuntime := #TotalSystemRuntime + T#100MS;  // Assuming 100ms cycle time
+   END_IF;
+
+   // Calculate runtime statistics
+   #sumRuntime := 0;
+   #MaxRuntime := T#0MS;
+   #MinRuntime := T#24H;
+
+   FOR #i := 1 TO 6 DO
+      #tempDuration := TIME_TO_DINT(#DeviceRuntime[#i]);
+      #sumRuntime := #sumRuntime + #tempDuration;
+
+      IF #DeviceRuntime[#i] > #MaxRuntime THEN
+         #MaxRuntime := #DeviceRuntime[#i];
+      END_IF;
+
+      IF #DeviceRuntime[#i] < #MinRuntime THEN
+         #MinRuntime := #DeviceRuntime[#i];
+      END_IF;
+   END_FOR;
+
+   // Calculate average runtime
+   IF #sumRuntime > 0 THEN
+      #AverageRuntime := DINT_TO_TIME(#sumRuntime / 6);
+   ELSE
+      #AverageRuntime := T#0MS;
+   END_IF;
+
+   // Calculate runtime balance (0-100%, 100% = perfectly balanced)
+   IF TIME_TO_DINT(#AverageRuntime) > 0 THEN
+      #tempDuration := TIME_TO_DINT(#MaxRuntime) - TIME_TO_DINT(#MinRuntime);
+      #deviation := DINT_TO_REAL(#tempDuration) / DINT_TO_REAL(TIME_TO_DINT(#AverageRuntime)) * 100.0;
+      #RuntimeBalance := 100.0 - #deviation;
+
+      IF #RuntimeBalance < 0.0 THEN
+         #RuntimeBalance := 0.0;
+      END_IF;
+
+      // Check for runtime imbalance error
+      IF #EnableLoadBalancing AND #deviation > #MaxRuntimeDeviation THEN
+         #ErrorCode := #ErrorCode OR #ERR_RUNTIME_IMBALANCE;
+      END_IF;
+   ELSE
+      #RuntimeBalance := 100.0;
+   END_IF;
+
+   // Calculate device utilization
+   FOR #i := 1 TO 6 DO
+      IF TIME_TO_DINT(#TotalSystemRuntime) > 0 THEN
+         #DeviceUtilization[#i] := DINT_TO_REAL(TIME_TO_DINT(#DeviceRuntime[#i])) /
+                                    DINT_TO_REAL(TIME_TO_DINT(#TotalSystemRuntime)) * 100.0;
+      ELSE
+         #DeviceUtilization[#i] := 0.0;
+      END_IF;
+   END_FOR;
+
+   // Calculate system efficiency
+   IF #TotalCyclesCompleted > 0 AND TIME_TO_DINT(#TotalSystemRuntime) > 0 THEN
+      #SystemEfficiency := DINT_TO_REAL(#TotalCyclesCompleted) /
+                          (DINT_TO_REAL(TIME_TO_DINT(#TotalSystemRuntime)) / 1000.0) * 100.0;
+   ELSE
+      #SystemEfficiency := 0.0;
+   END_IF;
+
+   //=============================================================================
+   // 8. SYSTEM STATUS OUTPUT
+   //=============================================================================
+
+   #SystemReady := #Enable AND
+                   NOT #SystemError AND
+                   #SystemInitialized AND
+                   #ActiveDeviceCount < #MaxSimultaneousDevices;
+
+   // If system not enabled, ensure all outputs are safe
+   IF NOT #Enable THEN
+      FOR #i := 1 TO 6 DO
+         IF #DeviceState[#i] <> #STATE_RUNNING THEN
+            #DeviceRun[#i] := FALSE;
+            #DeviceBusy[#i] := FALSE;
+         END_IF;
+      END_FOR;
+      #SystemReady := FALSE;
+   END_IF;
+
+END_FUNCTION_BLOCK
